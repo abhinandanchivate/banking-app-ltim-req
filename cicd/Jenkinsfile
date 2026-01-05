@@ -1,0 +1,260 @@
+pipeline {
+    agent any
+    
+    environment {
+        // Docker Hub credentials
+        DOCKER_REGISTRY = 'docker.io'
+        DOCKER_CREDENTIALS_ID = 'dockerhub-credentials'
+        IMAGE_NAME_BACKEND = 'banking-backend'
+        IMAGE_NAME_FRONTEND = 'banking-frontend'
+        IMAGE_TAG = "${BUILD_NUMBER}"
+        
+        // Database credentials
+        DB_CREDENTIALS_ID = 'banking-db-credentials'
+        
+        // SonarQube
+        SONARQUBE_URL = 'http://sonarqube:9000'
+        SONARQUBE_TOKEN = credentials('sonarqube-token')
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                echo 'Source code checked out successfully'
+            }
+        }
+        
+        stage('Build Backend') {
+            steps {
+                dir('backend') {
+                    sh 'mvn clean compile'
+                    echo 'Backend compilation completed'
+                }
+            }
+        }
+        
+        stage('Unit Tests - Backend') {
+            steps {
+                dir('backend') {
+                    sh 'mvn test'
+                    junit '**/target/surefire-reports/*.xml'
+                    echo 'Backend unit tests completed'
+                }
+            }
+        }
+        
+        stage('Code Quality Analysis') {
+            parallel {
+                stage('SonarQube Analysis - Backend') {
+                    steps {
+                        dir('backend') {
+                            sh '''
+                                mvn sonar:sonar \
+                                -Dsonar.host.url=${SONARQUBE_URL} \
+                                -Dsonar.login=${SONARQUBE_TOKEN}
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Checkstyle - Backend') {
+                    steps {
+                        dir('backend') {
+                            sh 'mvn checkstyle:check'
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Package Backend') {
+            steps {
+                dir('backend') {
+                    sh 'mvn package -DskipTests'
+                    archiveArtifacts artifacts: '**/target/*.jar', fingerprint: true
+                    echo 'Backend packaging completed'
+                }
+            }
+        }
+        
+        stage('Build Frontend') {
+            steps {
+                dir('frontend') {
+                    sh 'npm ci'
+                    sh 'npm run build --prod'
+                    echo 'Frontend build completed'
+                }
+            }
+        }
+        
+        stage('Unit Tests - Frontend') {
+            steps {
+                dir('frontend') {
+                    sh 'npm test -- --watch=false --code-coverage'
+                    publishHTML(target: [
+                        reportDir: 'coverage',
+                        reportFiles: 'index.html',
+                        reportName: 'Frontend Coverage Report'
+                    ])
+                }
+            }
+        }
+        
+        stage('Security Scan') {
+            parallel {
+                stage('Dependency Check - Backend') {
+                    steps {
+                        dir('backend') {
+                            sh 'mvn dependency-check:check'
+                        }
+                    }
+                }
+                
+                stage('npm Audit - Frontend') {
+                    steps {
+                        dir('frontend') {
+                            sh 'npm audit --production'
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Build Docker Images') {
+            parallel {
+                stage('Docker Build - Backend') {
+                    steps {
+                        script {
+                            dir('backend') {
+                                docker.build("${IMAGE_NAME_BACKEND}:${IMAGE_TAG}", "-f ../docker/Dockerfile.backend .")
+                                docker.build("${IMAGE_NAME_BACKEND}:latest", "-f ../docker/Dockerfile.backend .")
+                            }
+                        }
+                    }
+                }
+                
+                stage('Docker Build - Frontend') {
+                    steps {
+                        script {
+                            dir('frontend') {
+                                docker.build("${IMAGE_NAME_FRONTEND}:${IMAGE_TAG}", "-f ../docker/Dockerfile.frontend .")
+                                docker.build("${IMAGE_NAME_FRONTEND}:latest", "-f ../docker/Dockerfile.frontend .")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Push to Registry') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    docker.withRegistry("https://${DOCKER_REGISTRY}", DOCKER_CREDENTIALS_ID) {
+                        docker.image("${IMAGE_NAME_BACKEND}:${IMAGE_TAG}").push()
+                        docker.image("${IMAGE_NAME_BACKEND}:latest").push()
+                        docker.image("${IMAGE_NAME_FRONTEND}:${IMAGE_TAG}").push()
+                        docker.image("${IMAGE_NAME_FRONTEND}:latest").push()
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy to Staging') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    sh '''
+                        docker-compose -f docker/docker-compose.yml down
+                        docker-compose -f docker/docker-compose.yml up -d
+                    '''
+                }
+                echo 'Application deployed to staging environment'
+            }
+        }
+        
+        stage('Integration Tests') {
+            when {
+                branch 'main'
+            }
+            steps {
+                sh 'sleep 30' // Wait for services to be ready
+                dir('backend') {
+                    sh 'mvn verify -P integration-tests'
+                }
+            }
+        }
+        
+        stage('Performance Tests') {
+            when {
+                branch 'main'
+            }
+            steps {
+                sh '''
+                    # Run JMeter or Gatling tests here
+                    echo "Performance tests would run here"
+                '''
+            }
+        }
+        
+        stage('Approval for Production') {
+            when {
+                branch 'main'
+            }
+            steps {
+                input message: 'Deploy to Production?', ok: 'Deploy'
+            }
+        }
+        
+        stage('Deploy to Production') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    // Update Kubernetes deployment or other production deployment
+                    sh '''
+                        kubectl set image deployment/banking-backend banking-backend=${IMAGE_NAME_BACKEND}:${IMAGE_TAG}
+                        kubectl set image deployment/banking-frontend banking-frontend=${IMAGE_NAME_FRONTEND}:${IMAGE_TAG}
+                        kubectl rollout status deployment/banking-backend
+                        kubectl rollout status deployment/banking-frontend
+                    '''
+                }
+                echo 'Application deployed to production'
+            }
+        }
+    }
+    
+    post {
+        always {
+            // Clean up
+            sh 'docker system prune -f'
+            
+            // Send notifications
+            emailext (
+                subject: "Pipeline ${currentBuild.fullDisplayName} - ${currentBuild.result}",
+                body: """
+                    <h2>Build ${currentBuild.result}</h2>
+                    <p>Job: ${env.JOB_NAME}</p>
+                    <p>Build Number: ${env.BUILD_NUMBER}</p>
+                    <p>Build URL: ${env.BUILD_URL}</p>
+                """,
+                to: 'dev-team@learnlytica.com',
+                mimeType: 'text/html'
+            )
+        }
+        
+        success {
+            echo 'Pipeline completed successfully!'
+        }
+        
+        failure {
+            echo 'Pipeline failed. Check logs for details.'
+        }
+    }
+}
